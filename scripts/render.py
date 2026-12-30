@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Horizontal Filmstrip Album (v07 · 横滑相册) offline video renderer.
+"""Horizontal Filmstrip Album (b5-v07 · 横滑相册) offline video renderer.
 
-Self-contained in-app renderer using only Python stdlib, Pillow, NumPy,
-and ffmpeg (argv pipe, shell=False).
-Output: 720x1280 (9:16) @ 30fps, 242 frames (8.067s) H.264 yuv420p MP4
-        + 2x3 QA keyframe contact sheet.
+Self-contained in-app renderer using Python stdlib, Pillow, NumPy, optional
+OpenCV (guarded face-avoidance), and ffmpeg (argv pipe, shell=False).
+Supports 1..N arbitrary count of photos and/or video clips mixed freely.
+Output: 720x1280 (9:16) @ 30fps, adaptive duration (~1.03s/item; ~3.0s for 1 item),
+        H.264 yuv420p +faststart MP4 + 2x3 QA keyframe contact sheet.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import argparse
 import json
 import math
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -20,77 +22,69 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
+try:
+    import cv2  # type: ignore
+except Exception:
+    cv2 = None
+
 CANVAS_W = 720
 CANVAS_H = 1280
 FPS = 30
-TOTAL_FRAMES = 242
-DURATION_SEC = TOTAL_FRAMES / FPS
 
-# 8 exact beat frames for 9-slot horizontal strip (opening 3 frames, 7-frame quintic slides)
 OPENING_FRAMES = 3
+HOLD_FRAMES = 24
 SLIDE_FRAMES = 7
-BEATS = [6, 37, 68, 99, 130, 161, 192, 223]
-SLOT_PHOTO_SEQ = [0, 1, 2, 3, 4, 5, 0, 6, 7]
+STEP_FRAMES = HOLD_FRAMES + SLIDE_FRAMES
+POP_DUR = 6
+CARD_GAP = 16
 
-# Sculptural varied vertical card geometries (width, height, y_center_offset) + pitch-black gaps
-SLOT_LAYOUTS: list[tuple[int, int, int]] = [
-    (484, 744, 0),
-    (424, 636, 22),
-    (512, 774, -14),
-    (432, 662, 28),
-    (524, 796, -18),
-    (452, 694, 16),
-    (492, 752, -10),
-    (438, 654, 24),
-    (506, 766, -8),
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".flv", ".wmv", ".mts", ".m2ts"}
+
+# Alternating narrow vertical card geometries (even w, even h, y_offset) on pure black canvas.
+# Narrow widths (~412-452px on 720px canvas) ensure adjacent previous/next cards always peek on edges.
+CARD_LAYOUTS: list[tuple[int, int, int]] = [
+    (436, 744, -14),
+    (412, 656, 24),
+    (452, 780, -18),
+    (418, 672, 26),
+    (446, 764, -12),
+    (424, 682, 20),
+    (440, 752, -10),
+    (416, 652, 22),
 ]
-CARD_GAP = 18
 
-# Curated vibrant per-slot accent palette (icy blue, golden yellow, peach coral, mint, rose, sky, amber, aqua)
+# Luminous photo-harmonized accent palette matching v07 reference aesthetic
 DEFAULT_PALETTE: list[str] = [
-    "#62d8ff",
-    "#ffd84d",
-    "#ff8e72",
-    "#6ef0b4",
-    "#ff7eb6",
-    "#8cb4ff",
-    "#62d8ff",
-    "#ffb84d",
-    "#5ef2e6",
+    "#ffe259",  # warm gold
+    "#4be8ff",  # electric ice-cyan
+    "#ff6fa3",  # coral rose
+    "#5ef7a8",  # mint jade
+    "#fff7dc",  # sunlit cream
+    "#68d2ff",  # sky ice
+    "#ff9671",  # warm peach
+    "#ffe259",  # warm gold
 ]
 
-# Asymmetric editorial corner anchor positions (nx, ny) per slot avoiding central portrait eyes/face
-CHAR_ANCHORS: list[tuple[float, float]] = [
-    (0.84, 0.14),
-    (0.18, 0.84),
-    (0.83, 0.83),
-    (0.18, 0.15),
-    (0.84, 0.84),
-    (0.18, 0.83),
-    (0.83, 0.14),
-    (0.19, 0.15),
-    (0.83, 0.15),
+DEFAULT_POETIC_PHRASES: list[str] = [
+    "晚。风。吹。",
+    "城。市。光。",
+    "小。日。常。",
+    "甜。度。满。",
+    "林。林。林。林。",
+    "夜。色。蓝。",
+    "冬。雪。落。",
+    "山。水。间。",
 ]
 
-# Distinct focus offsets when photos repeat (graceful 1..N photo count)
-REPEAT_FOCUSES: list[tuple[float, float, float]] = [
-    (0.50, 0.44, 1.00),
-    (0.42, 0.36, 1.12),
-    (0.58, 0.50, 1.10),
-    (0.48, 0.58, 1.15),
-    (0.36, 0.44, 1.14),
-    (0.64, 0.38, 1.14),
-    (0.50, 0.32, 1.16),
-    (0.52, 0.62, 1.12),
-    (0.44, 0.48, 1.08),
-]
+PUNCT_ATTACH = set("。，、.,!?！？·…~—")
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 FONTS_DIR = SKILL_ROOT / "assets" / "fonts"
-FONT_INTER = FONTS_DIR / "Inter-ExtraBold.ttf"
-FONT_OSWALD = FONTS_DIR / "Oswald-Bold.ttf"
-FONT_CJK = FONTS_DIR / "NotoSansSC-Bold.ttf"
+FONT_PRIMARY = FONTS_DIR / "ZCOOLXiaoWei-Regular.ttf"
+FONT_FALLBACK = FONTS_DIR / "NotoSerifSC-Bold.ttf"
 REF_AUDIO_PATH = SKILL_ROOT / "assets" / "reference.m4a"
+
+_CMAP_CACHE: dict[Path, set[int]] = {}
 
 
 class RenderError(Exception):
@@ -107,9 +101,27 @@ def emit_json(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def ease_out_slide(u: float) -> float:
+    """Crisp, silky 7-frame smooth ease-out curve for beat-synced horizontal slide."""
+    u = max(0.0, min(1.0, u))
+    return 1.0 - (1.0 - u) ** 3.2
+
+
 def quintic_ease(u: float) -> float:
     u = max(0.0, min(1.0, u))
     return u * u * u * (u * (6.0 * u - 15.0) + 10.0)
+
+
+def pop_spring_scale(u: float) -> float:
+    """Snappy spring overshoot curve: 0.20 -> 1.18 -> 1.00."""
+    u = max(0.0, min(1.0, u))
+    if u < 0.55:
+        t = u / 0.55
+        e = 1.0 - (1.0 - t) ** 2.4
+        return 0.20 + (1.18 - 0.20) * e
+    t = (u - 0.55) / 0.45
+    e = t * t * (3.0 - 2.0 * t)
+    return 1.18 + (1.00 - 1.18) * e
 
 
 def parse_hex_color(value: str, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -124,27 +136,78 @@ def parse_hex_color(value: str, fallback: tuple[int, int, int]) -> tuple[int, in
     return fallback
 
 
-def contains_cjk(ch: str) -> bool:
-    cp = ord(ch)
-    return (
-        0x4E00 <= cp <= 0x9FFF
-        or 0x3400 <= cp <= 0x4DBF
-        or 0x3000 <= cp <= 0x303F
-        or 0xFF00 <= cp <= 0xFFEF
-    )
+def read_ttf_cmap(path: Path) -> set[int]:
+    """Read supported Unicode codepoints from a TrueType cmap table using stdlib struct."""
+    if path in _CMAP_CACHE:
+        return _CMAP_CACHE[path]
+    cps: set[int] = set()
+    try:
+        data = path.read_bytes()
+        if len(data) < 12:
+            _CMAP_CACHE[path] = cps
+            return cps
+        num_tables = struct.unpack_from(">H", data, 4)[0]
+        cmap_off = 0
+        for i in range(num_tables):
+            rec = 12 + i * 16
+            if rec + 16 > len(data):
+                break
+            tag = data[rec : rec + 4]
+            if tag == b"cmap":
+                cmap_off = struct.unpack_from(">I", data, rec + 8)[0]
+                break
+        if cmap_off and cmap_off + 4 <= len(data):
+            nsub = struct.unpack_from(">H", data, cmap_off + 2)[0]
+            for i in range(nsub):
+                sub_rec = cmap_off + 4 + i * 8
+                if sub_rec + 8 > len(data):
+                    break
+                sub_off = cmap_off + struct.unpack_from(">I", data, sub_rec + 4)[0]
+                if sub_off + 2 > len(data):
+                    continue
+                fmt = struct.unpack_from(">H", data, sub_off)[0]
+                if fmt == 4 and sub_off + 14 <= len(data):
+                    seg_count = struct.unpack_from(">H", data, sub_off + 6)[0] // 2
+                    end_base = sub_off + 14
+                    start_base = end_base + seg_count * 2 + 2
+                    if start_base + seg_count * 2 <= len(data):
+                        for s_idx in range(seg_count):
+                            end_c = struct.unpack_from(">H", data, end_base + s_idx * 2)[0]
+                            start_c = struct.unpack_from(">H", data, start_base + s_idx * 2)[0]
+                            if start_c != 0xFFFF and end_c >= start_c:
+                                cps.update(range(start_c, min(end_c + 1, 0x10000)))
+                elif fmt == 12 and sub_off + 16 <= len(data):
+                    n_groups = struct.unpack_from(">I", data, sub_off + 12)[0]
+                    g_base = sub_off + 16
+                    for g_idx in range(n_groups):
+                        off = g_base + g_idx * 12
+                        if off + 12 > len(data):
+                            break
+                        sc, ec, _ = struct.unpack_from(">III", data, off)
+                        if ec >= sc and (ec - sc) < 65536:
+                            cps.update(range(sc, ec + 1))
+    except Exception:
+        pass
+    _CMAP_CACHE[path] = cps
+    return cps
 
 
-def load_glyph_font(ch: str, size: int, style: str = "bold") -> tuple[ImageFont.FreeTypeFont, bool]:
-    if contains_cjk(ch):
-        candidates = [FONT_CJK, FONT_INTER, FONT_OSWALD]
-    elif style == "condensed":
-        candidates = [FONT_OSWALD, FONT_INTER, FONT_CJK]
-    else:
-        candidates = [FONT_INTER, FONT_OSWALD, FONT_CJK]
-    for path in candidates:
+def select_font_for_token(token: str, size: int, prefer_bold: bool = False) -> tuple[ImageFont.FreeTypeFont, bool]:
+    order = [FONT_FALLBACK, FONT_PRIMARY] if prefer_bold else [FONT_PRIMARY, FONT_FALLBACK]
+    chars = [ch for ch in token if not ch.isspace()]
+    for path in order:
+        if not path.is_file():
+            continue
+        cmap = read_ttf_cmap(path)
+        if not cmap or all(ord(ch) in cmap for ch in chars):
+            try:
+                return ImageFont.truetype(str(path), max(14, int(size))), True
+            except OSError:
+                continue
+    for path in order:
         if path.is_file():
             try:
-                return ImageFont.truetype(str(path), max(16, int(size))), True
+                return ImageFont.truetype(str(path), max(14, int(size))), True
             except OSError:
                 continue
     return ImageFont.load_default(), False
@@ -168,6 +231,10 @@ def resolve_input_path(raw: str, field: str) -> Path:
     return p
 
 
+def is_video_path(path: Path) -> bool:
+    return path.suffix.lower() in VIDEO_EXTS
+
+
 def cover_crop(img: Image.Image, target_w: int, target_h: int, focus: tuple[float, float], zoom: float = 1.0) -> Image.Image:
     src_w, src_h = img.size
     fx = float(np.clip(focus[0], 0.0, 1.0))
@@ -181,147 +248,418 @@ def cover_crop(img: Image.Image, target_w: int, target_h: int, focus: tuple[floa
     return img.crop((x0, y0, x0 + crop_w, y0 + crop_h)).resize((target_w, target_h), Image.Resampling.LANCZOS)
 
 
-def extract_first_char(item: Any, fallback: str) -> str:
-    s = str(item or "").strip()
-    for ch in s:
-        if not ch.isspace():
-            return ch
-    return fallback
-
-
-def parse_slot_chars(cfg: dict[str, Any]) -> list[str]:
-    default_8 = ["S", "L", "I", "D", "E", "N", "O", "W"]
-    raw = cfg.get("text", cfg.get("letters", cfg.get("chars")))
-    chars_8: list[str] = []
-    if isinstance(raw, str):
-        non_ws = [ch for ch in raw.strip() if not ch.isspace()]
-        if non_ws:
-            chars_8 = [non_ws[i % len(non_ws)] for i in range(8)]
-    elif isinstance(raw, list) and raw:
-        cleaned = [extract_first_char(item, "") for item in raw]
-        cleaned = [c for c in cleaned if c]
-        if cleaned:
-            chars_8 = [cleaned[i % len(cleaned)] for i in range(8)]
-    if not chars_8:
-        chars_8 = default_8
-    # Map 8 photo chars across the 9 slots [0,1,2,3,4,5,0,6,7]
-    if isinstance(raw, list) and len(raw) >= 9:
-        c9 = [extract_first_char(raw[i], chars_8[SLOT_PHOTO_SEQ[i]]) for i in range(9)]
-        return c9
-    return [chars_8[SLOT_PHOTO_SEQ[i]] for i in range(9)]
-
-
-def auto_contrast_color(
-    rgb: tuple[int, int, int], local_luma: float
-) -> tuple[tuple[int, int, int], tuple[int, int, int, int], int]:
-    """Adjust accent color and shadow strength based on underlying photo brightness."""
-    r, g, b = rgb
-    if local_luma > 0.68:
-        # Bright area: deepen saturation slightly and strengthen dark shadow halo
-        r2 = max(0, int(round(r * 0.80)))
-        g2 = max(0, int(round(g * 0.80)))
-        b2 = max(0, int(round(b * 0.80)))
-        return (r2, g2, b2), (8, 10, 16, 200), 7
-    if local_luma > 0.50:
-        return (r, g, b), (8, 10, 16, 165), 6
-    # Dark/mid area: keep bright luminous hue with crisp soft drop shadow
-    r2 = min(255, int(round(r * 1.04)))
-    g2 = min(255, int(round(g * 1.04)))
-    b2 = min(255, int(round(b * 1.04)))
-    return (r2, g2, b2), (0, 0, 0, 145), 5
-
-
-def render_card_with_accent_char(
-    photo_rgb: Image.Image,
-    char: str,
-    accent_rgb: tuple[int, int, int],
-    anchor: tuple[float, float],
-    font_style: str,
-) -> tuple[Image.Image, bool]:
-    """Composite 1 bold oversized accent letter + crisp micro-dot on the photo card."""
-    w, h = photo_rgb.size
-    card = photo_rgb.convert("RGBA")
-
-    # Subtle gallery vignette on card edges for cohesive dark-gallery transition
-    arr_rgb = np.asarray(photo_rgb, dtype=np.float32) / 255.0
+def apply_subtle_gallery_vignette(rgb_arr: np.ndarray) -> np.ndarray:
+    h, w, _ = rgb_arr.shape
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     xn = (xx / max(1, w - 1) - 0.5) * 2.0
     yn = (yy / max(1, h - 1) - 0.5) * 2.0
-    edge_v = np.clip(1.0 - 0.08 * np.clip(xn * xn * 0.55 + yn * yn * 0.45 - 0.45, 0.0, 1.0), 0.88, 1.0)
-    card_rgb = np.clip(arr_rgb * edge_v[..., None] * 255.0, 0.0, 255.0).astype(np.uint8)
-    card = Image.fromarray(card_rgb, mode="RGB").convert("RGBA")
+    edge_v = np.clip(1.0 - 0.07 * np.clip(xn * xn * 0.55 + yn * yn * 0.45 - 0.48, 0.0, 1.0), 0.90, 1.0)
+    return np.clip(rgb_arr.astype(np.float32) * edge_v[..., None], 0.0, 255.0).astype(np.uint8)
 
-    is_cjk = contains_cjk(char)
-    base_fs = int(round(min(w, h) * (0.28 if is_cjk else 0.32)))
-    font, ok = load_glyph_font(char, base_fs, style=font_style)
 
-    # Measure glyph at 2x supersampling for ultra-clean curves
-    ss = 2
-    font_hi, ok_hi = load_glyph_font(char, base_fs * ss, style=font_style)
-    ok = ok and ok_hi
-    tmp_d = ImageDraw.Draw(card)
-    bb = tmp_d.textbbox((0, 0), char, font=font)
-    gw = max(1, bb[2] - bb[0])
-    gh = max(1, bb[3] - bb[1])
+class VideoCardReader:
+    """Streams live cover-cropped RGB24 frames from a video clip via ffmpeg rawvideo pipe."""
 
-    # Clamp center cleanly inside card margins
-    margin_x = int(w * 0.06) + gw // 2
-    margin_y = int(h * 0.05) + gh // 2
-    cx = int(round(np.clip(anchor[0] * w, margin_x, max(margin_x, w - margin_x))))
-    cy = int(round(np.clip(anchor[1] * h, margin_y, max(margin_y, h - margin_y))))
+    def __init__(self, ffmpeg_bin: str, path: Path, w: int, h: int, focus: tuple[float, float]):
+        self.ffmpeg_bin = ffmpeg_bin
+        self.path = path
+        self.w = w
+        self.h = h
+        self.focus = focus
+        self.frame_bytes = w * h * 3
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.last_frame: np.ndarray | None = None
+        self.first_frame: np.ndarray = self._probe_first_frame()
 
-    # Measure local brightness under glyph bounding box
-    lx0 = max(0, cx - gw // 2 - 12)
-    lx1 = min(w, cx + gw // 2 + 12)
-    ly0 = max(0, cy - gh // 2 - 12)
-    ly1 = min(h, cy + gh // 2 + 12)
-    patch = arr_rgb[ly0:ly1, lx0:lx1]
-    if patch.size > 0:
-        local_luma = float(np.mean(0.299 * patch[..., 0] + 0.587 * patch[..., 1] + 0.114 * patch[..., 2]))
+    def _build_vf(self) -> str:
+        fx = float(np.clip(self.focus[0], 0.0, 1.0))
+        fy = float(np.clip(self.focus[1], 0.0, 1.0))
+        return (
+            f"fps={FPS},"
+            f"scale={self.w}:{self.h}:force_original_aspect_ratio=increase,"
+            f"crop={self.w}:{self.h}:(iw-{self.w})*{fx:.4f}:(ih-{self.h})*{fy:.4f}"
+        )
+
+    def _probe_first_frame(self) -> np.ndarray:
+        cmd = [
+            self.ffmpeg_bin,
+            "-loglevel",
+            "error",
+            "-i",
+            str(self.path),
+            "-vf",
+            self._build_vf(),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False)
+        if res.returncode != 0 or len(res.stdout) < self.frame_bytes:
+            raise RenderError(
+                "VIDEO_DECODE_ERROR",
+                f"Cannot decode video '{self.path.name}'.",
+                "Provide a valid MP4/MOV/WebM video file.",
+                {"stderr": res.stderr.decode("utf-8", errors="replace")[:300]},
+            )
+        return np.frombuffer(res.stdout[: self.frame_bytes], dtype=np.uint8).reshape((self.h, self.w, 3)).copy()
+
+    def start(self) -> None:
+        if self.proc is not None:
+            return
+        cmd = [
+            self.ffmpeg_bin,
+            "-loglevel",
+            "error",
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(self.path),
+            "-vf",
+            self._build_vf(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False)
+
+    def next_frame(self) -> np.ndarray:
+        if self.proc is None:
+            self.start()
+        assert self.proc is not None and self.proc.stdout is not None
+        buf = self.proc.stdout.read(self.frame_bytes)
+        if len(buf) == self.frame_bytes:
+            arr = np.frombuffer(buf, dtype=np.uint8).reshape((self.h, self.w, 3))
+            self.last_frame = arr
+            return arr
+        return self.last_frame if self.last_frame is not None else self.first_frame
+
+    def close(self) -> None:
+        if self.proc is not None:
+            try:
+                if self.proc.stdout:
+                    self.proc.stdout.close()
+                self.proc.terminate()
+                self.proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+
+
+def detect_face_norm_box(rgb_arr: np.ndarray) -> tuple[float, float, float, float] | None:
+    """Optional guarded OpenCV Haar frontal face detector returning normalized (x0, y0, x1, y1)."""
+    if cv2 is None:
+        return None
+    try:
+        gray = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2GRAY)
+        h, w = gray.shape
+        for xml_name in ("haarcascade_frontalface_alt2.xml", "haarcascade_frontalface_default.xml"):
+            cascade_path = Path(cv2.data.haarcascades) / xml_name
+            if not cascade_path.is_file():
+                continue
+            clf = cv2.CascadeClassifier(str(cascade_path))
+            faces = clf.detectMultiScale(gray, scaleFactor=1.08, minNeighbors=4, minSize=(int(w * 0.16), int(h * 0.10)))
+            if len(faces) > 0:
+                fx, fy, fw, fh = max(faces, key=lambda b: int(b[2]) * int(b[3]))
+                return (fx / w, fy / h, (fx + fw) / w, (fy + fh) / h)
+        return None
+    except Exception:
+        return None
+
+
+def parse_tokens_from_item(item: Any) -> list[str]:
+    """Parse a poetic Chinese phrase or token array into 2-6 pop-out units (e.g. '林。林。林。' -> ['林。','林。','林。'])."""
+    if isinstance(item, list):
+        tokens = [str(x).strip() for x in item if str(x).strip()]
+        return tokens[:6] if tokens else ["风。", "光。", "影。"]
+    s = str(item or "").strip()
+    if not s:
+        return ["风。", "光。", "影。"]
+    # If explicitly space/slash separated, honor user grouping
+    parts = [p.strip() for p in s.replace("/", " ").replace("|", " ").split() if p.strip()]
+    if len(parts) >= 2:
+        return parts[:6]
+    # Split character-by-character, attaching trailing punctuation (e.g. '。') to its preceding char
+    tokens: list[str] = []
+    for ch in s:
+        if ch.isspace():
+            continue
+        if ch in PUNCT_ATTACH and tokens:
+            tokens[-1] += ch
+        else:
+            tokens.append(ch)
+    return tokens[:6] if tokens else ["风。", "光。", "影。"]
+
+
+def parse_all_card_tokens(cfg: dict[str, Any], n_cards: int) -> list[list[str]]:
+    raw = cfg.get("text", cfg.get("texts", cfg.get("captions", cfg.get("phrases"))))
+    parsed: list[list[str]] = []
+    if isinstance(raw, list) and raw:
+        parsed = [parse_tokens_from_item(it) for it in raw]
+    elif isinstance(raw, str) and raw.strip():
+        # Split multi-card string by newline or semicolon if given
+        if "\n" in raw or ";" in raw or "；" in raw:
+            segs = [x.strip() for x in raw.replace("；", ";").replace("\n", ";").split(";") if x.strip()]
+            parsed = [parse_tokens_from_item(seg) for seg in segs]
+        else:
+            parsed = [parse_tokens_from_item(raw)]
+    if not parsed:
+        parsed = [parse_tokens_from_item(p) for p in DEFAULT_POETIC_PHRASES]
+    return [parsed[i % len(parsed)] for i in range(n_cards)]
+
+
+def generate_scatter_positions(pattern_id: int, count: int) -> list[tuple[float, float]]:
+    """Return normalized (nx, ny) token centers matching v07's iconic staircase / arc / column cascades."""
+    k = max(1, count)
+    pts: list[tuple[float, float]] = []
+    pid = pattern_id % 6
+    if pid == 0:
+        # Staircase down-left (iconic v07 '林。林。林。林。' & '小。狗。' diagonal)
+        x0, y0 = 0.67, 0.25 if k >= 4 else 0.30
+        dx = -0.115 if k <= 4 else -0.095
+        dy = 0.125 if k <= 4 else 0.105
+        for i in range(k):
+            pts.append((x0 + i * dx, y0 + i * dy))
+    elif pid == 1:
+        # Diagonal down-right cascade (iconic v07 doorway / blue night)
+        x0, y0 = 0.25, 0.26 if k >= 4 else 0.32
+        dx = 0.13 if k <= 4 else 0.105
+        dy = 0.125 if k <= 4 else 0.105
+        for i in range(k):
+            pts.append((x0 + i * dx, y0 + i * dy))
+    elif pid == 2:
+        # Gentle rising/shoreline diagonal arc (iconic v07 waves card)
+        for i in range(k):
+            t = i / max(1, k - 1) if k > 1 else 0.5
+            nx = 0.23 + 0.54 * t
+            ny = 0.66 - 0.28 * t + 0.045 * math.sin(t * math.pi * 2.0)
+            pts.append((nx, ny))
+    elif pid == 3:
+        # Poetic staggered vertical column (iconic v07 mountain/lake card)
+        y0 = 0.22 if k >= 4 else 0.28
+        step_y = min(0.15, 0.52 / max(1, k - 1)) if k > 1 else 0.0
+        for i in range(k):
+            nx = 0.52 + (0.055 if i % 2 == 0 else -0.055)
+            ny = y0 + i * step_y
+            pts.append((nx, ny))
+    elif pid == 4:
+        # Upper diagonal drift (keeps lower subject clean)
+        for i in range(k):
+            t = i / max(1, k - 1) if k > 1 else 0.5
+            nx = 0.24 + 0.52 * t
+            ny = 0.19 + 0.18 * t + (0.025 if i % 2 else -0.025)
+            pts.append((nx, ny))
     else:
-        local_luma = 0.35
+        # Lower diagonal staircase (portrait-friendly: stays comfortably below face)
+        for i in range(k):
+            t = i / max(1, k - 1) if k > 1 else 0.5
+            nx = 0.24 + 0.52 * t
+            ny = 0.65 + 0.16 * t
+            pts.append((nx, ny))
+    return [(float(np.clip(x, 0.16, 0.84)), float(np.clip(y, 0.14, 0.86))) for x, y in pts]
 
-    final_rgb, shadow_rgba, blur_r = auto_contrast_color(accent_rgb, local_luma)
 
-    pad = 24
-    hi_w = (gw + pad * 2) * ss
-    hi_h = (gh + pad * 2) * ss
+def pick_best_positions(
+    card_idx: int,
+    count: int,
+    face_box: tuple[float, float, float, float] | None,
+) -> list[tuple[float, float]]:
+    preferred = generate_scatter_positions(card_idx, count)
+    if face_box is None:
+        return preferred
+    fx0, fy0, fx1, fy1 = face_box
+    pad = 0.05
 
-    # Shadow layer
-    sh_hi = Image.new("RGBA", (hi_w, hi_h), (0, 0, 0, 0))
-    sh_d = ImageDraw.Draw(sh_hi)
-    bb_hi = sh_d.textbbox((0, 0), char, font=font_hi)
-    ox_hi = (hi_w - (bb_hi[2] - bb_hi[0])) // 2 - bb_hi[0]
-    oy_hi = (hi_h - (bb_hi[3] - bb_hi[1])) // 2 - bb_hi[1]
-    sh_d.text((ox_hi, oy_hi + 3 * ss), char, font=font_hi, fill=shadow_rgba)
-    sh_img = sh_hi.resize((gw + pad * 2, gh + pad * 2), Image.Resampling.LANCZOS).filter(
-        ImageFilter.GaussianBlur(radius=blur_r)
-    )
+    def overlap_score(pts: list[tuple[float, float]]) -> int:
+        hits = 0
+        for nx, ny in pts:
+            if (fx0 - pad) <= nx <= (fx1 + pad) and (fy0 - pad) <= ny <= (fy1 + pad):
+                hits += 1
+        return hits
 
-    # Crisp main glyph layer (plus thin dark outline when photo patch is very bright)
-    fg_hi = Image.new("RGBA", (hi_w, hi_h), (0, 0, 0, 0))
-    fg_d = ImageDraw.Draw(fg_hi)
-    stroke_w = 2 * ss if local_luma > 0.68 else 0
-    fg_d.text(
-        (ox_hi, oy_hi),
-        char,
-        font=font_hi,
-        fill=(*final_rgb, 250),
-        stroke_width=stroke_w,
-        stroke_fill=(12, 16, 24, 185) if stroke_w else None,
-    )
-    # Restrained matching accent period/dot beside bottom-right of glyph (editorial v07 cadence)
-    dot_r = max(4, int(round(base_fs * 0.048))) * ss
-    dot_x = min(hi_w - dot_r - 4, ox_hi + bb_hi[2] + int(dot_r * 1.4))
-    dot_y = min(hi_h - dot_r - 4, oy_hi + bb_hi[3] - int(dot_r * 0.8))
-    fg_d.ellipse([dot_x - dot_r, dot_y - dot_r, dot_x + dot_r, dot_y + dot_r], fill=(*final_rgb, 245))
-    fg_img = fg_hi.resize((gw + pad * 2, gh + pad * 2), Image.Resampling.LANCZOS)
+    if overlap_score(preferred) == 0:
+        return preferred
+    # Try portrait-safe patterns first (lower staircase, upper drift, side columns)
+    candidates = [
+        generate_scatter_positions(5, count),
+        generate_scatter_positions(4, count),
+        generate_scatter_positions(2, count),
+        [(0.20, 0.20 + i * 0.14) for i in range(count)],
+        [(0.80, 0.20 + i * 0.14) for i in range(count)],
+    ]
+    best = preferred
+    best_s = overlap_score(preferred)
+    for cand in candidates:
+        s = overlap_score(cand)
+        if s < best_s:
+            best = cand
+            best_s = s
+            if best_s == 0:
+                break
+    return best
 
-    dest_x = cx - (gw + pad * 2) // 2
-    dest_y = cy - (gh + pad * 2) // 2
-    card.alpha_composite(sh_img, dest=(dest_x, dest_y))
-    card.alpha_composite(fg_img, dest=(dest_x, dest_y))
-    return card.convert("RGB"), ok
+
+def render_token_sprite(
+    token: str,
+    font_size: int,
+    accent_rgb: tuple[int, int, int],
+    local_luma: float,
+    prefer_bold: bool = False,
+) -> tuple[Image.Image, bool]:
+    """Pre-render a crisp 2x-supersampled Chinese serif token with soft dark halo & tight '。' kerning."""
+    ss = 2
+    fs_hi = font_size * ss
+    font_hi, ok = select_font_for_token(token, fs_hi, prefer_bold=prefer_bold)
+
+    # Separate trailing Chinese period '。' so it sits tightly tucked at bottom-right like v07
+    has_cn_dot = len(token) >= 2 and token.endswith("。")
+    main_part = token[:-1] if has_cn_dot else token
+
+    probe = Image.new("RGBA", (fs_hi * 5, fs_hi * 3), (0, 0, 0, 0))
+    pd = ImageDraw.Draw(probe)
+    bb_m = pd.textbbox((0, 0), main_part, font=font_hi)
+    mw = max(1, bb_m[2] - bb_m[0])
+    mh = max(1, bb_m[3] - bb_m[1])
+
+    dot_font_hi = font_hi
+    dot_dx = 0
+    dot_w = 0
+    bb_d = (0, 0, 0, 0)
+    if has_cn_dot:
+        dot_font_hi, ok_d = select_font_for_token("。", int(fs_hi * 0.86), prefer_bold=prefer_bold)
+        ok = ok and ok_d
+        bb_d = pd.textbbox((0, 0), "。", font=dot_font_hi)
+        dot_w = max(1, bb_d[2] - bb_d[0])
+        dot_dx = int(round(mw * 0.96))
+
+    total_w_hi = mw + (dot_dx - mw + dot_w + int(fs_hi * 0.08) if has_cn_dot else 0)
+    total_h_hi = max(mh, int(fs_hi * 1.05))
+    pad_hi = 26 * ss
+    canvas_w_hi = total_w_hi + pad_hi * 2
+    canvas_h_hi = total_h_hi + pad_hi * 2
+
+    ox = pad_hi - bb_m[0]
+    oy = (canvas_h_hi - mh) // 2 - bb_m[1]
+
+    # Auto-contrast tuning: keep luminous poetic hues pure & glowing with crisp soft dark halo
+    r, g, b = accent_rgb
+    if local_luma > 0.70:
+        fg_rgb = (r, g, b)
+        sh_alpha = 235
+        blur_r = 5.2
+        halo_sw = max(2, int(round(2.4 * ss)))
+    elif local_luma > 0.48:
+        fg_rgb = (r, g, b)
+        sh_alpha = 205
+        blur_r = 4.6
+        halo_sw = max(2, int(round(1.8 * ss)))
+    else:
+        fg_rgb = (min(255, int(r * 1.05)), min(255, int(g * 1.05)), min(255, int(b * 1.05)))
+        sh_alpha = 180
+        blur_r = 4.0
+        halo_sw = max(1, int(round(1.4 * ss)))
+
+    def draw_parts(dr: ImageDraw.ImageDraw, fill: tuple[int, int, int, int], dy: int = 0, sw: int = 0) -> None:
+        sfill = fill if sw else None
+        dr.text((ox, oy + dy), main_part, font=font_hi, fill=fill, stroke_width=sw, stroke_fill=sfill)
+        if has_cn_dot:
+            dx_pos = pad_hi + dot_dx - bb_d[0]
+            dy_pos = (canvas_h_hi - mh) // 2 + mh - (bb_d[3] - bb_d[1]) - bb_d[1] + int(fs_hi * 0.04) + dy
+            dr.text((dx_pos, dy_pos), "。", font=dot_font_hi, fill=fill, stroke_width=sw, stroke_fill=sfill)
+
+    out_w = max(1, canvas_w_hi // ss)
+    out_h = max(1, canvas_h_hi // ss)
+
+    # Crisp soft dark drop shadow / halo layer behind delicate calligraphy strokes
+    sh_hi = Image.new("RGBA", (canvas_w_hi, canvas_h_hi), (0, 0, 0, 0))
+    draw_parts(ImageDraw.Draw(sh_hi), (4, 6, 12, sh_alpha), dy=2 * ss, sw=halo_sw)
+    sh_img = sh_hi.resize((out_w, out_h), Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(radius=blur_r))
+
+    # Pure luminous foreground calligraphy glyph (zero muddy dark stroke)
+    fg_hi = Image.new("RGBA", (canvas_w_hi, canvas_h_hi), (0, 0, 0, 0))
+    draw_parts(ImageDraw.Draw(fg_hi), (*fg_rgb, 255), dy=0, sw=0)
+    fg_img = fg_hi.resize((out_w, out_h), Image.Resampling.LANCZOS)
+
+    combined = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+    combined.alpha_composite(sh_img)
+    combined.alpha_composite(fg_img)
+    return combined, ok
+
+
+def alpha_blit_rgba_onto_rgb(dst_rgb: np.ndarray, sprite_rgba: np.ndarray, cx: int, cy: int, alpha_mul: float = 1.0) -> None:
+    """Fast in-place numpy alpha blend of an RGBA sprite centered at (cx, cy) onto dst_rgb."""
+    sh, sw, _ = sprite_rgba.shape
+    dh, dw, _ = dst_rgb.shape
+    x0 = cx - sw // 2
+    y0 = cy - sh // 2
+    x1 = x0 + sw
+    y1 = y0 + sh
+
+    sx0 = max(0, -x0)
+    sy0 = max(0, -y0)
+    dx0 = max(0, x0)
+    dy0 = max(0, y0)
+    dx1 = min(dw, x1)
+    dy1 = min(dh, y1)
+    if dx1 <= dx0 or dy1 <= dy0:
+        return
+    sx1 = sx0 + (dx1 - dx0)
+    sy1 = sy0 + (dy1 - dy0)
+
+    src = sprite_rgba[sy0:sy1, sx0:sx1]
+    a = (src[..., 3:4].astype(np.float32) / 255.0) * alpha_mul
+    dst_slice = dst_rgb[dy0:dy1, dx0:dx1].astype(np.float32)
+    blended = dst_slice * (1.0 - a) + src[..., :3].astype(np.float32) * a
+    dst_rgb[dy0:dy1, dx0:dx1] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
+
+
+def blit_card_subpixel(
+    frame: np.ndarray,
+    card_rgb: np.ndarray,
+    screen_x_float: float,
+    y0: int,
+) -> None:
+    """Blit card_rgb onto 720x1280 frame at fractional horizontal coordinate with crisp linear anti-aliasing."""
+    ch, cw, _ = card_rgb.shape
+    x_floor = int(math.floor(screen_x_float))
+    frac = screen_x_float - x_floor
+
+    if frac < 1e-3 or frac > 0.999:
+        xi = int(round(screen_x_float))
+        dx0 = max(0, xi)
+        dx1 = min(CANVAS_W, xi + cw)
+        if dx1 <= dx0:
+            return
+        sx0 = dx0 - xi
+        sx1 = sx0 + (dx1 - dx0)
+        frame[y0 : y0 + ch, dx0:dx1, :] = card_rgb[:, sx0:sx1, :]
+        return
+
+    # Sub-pixel horizontal blend across [x_floor, x_floor + cw]
+    # Pixel at dx corresponds to card x = dx - screen_x_float = (dx - x_floor) - frac
+    dx0 = max(0, x_floor)
+    dx1 = min(CANVAS_W, x_floor + cw + 1)
+    if dx1 <= dx0:
+        return
+    # Pad card with 1 black column on left & right so card edges smoothly anti-alias onto #000000
+    padded = np.zeros((ch, cw + 2, 3), dtype=np.float32)
+    padded[:, 1 : cw + 1, :] = card_rgb.astype(np.float32)
+    idx_left = (dx0 - x_floor)  # maps to padded index: card col = idx_left - 1 -> padded col = idx_left
+    idx_right = idx_left + (dx1 - dx0)
+    # Linear sample at s = (dx - x_floor) - frac: between floor = (dx - x_floor - 1) and ceil = (dx - x_floor)
+    # In padded coords (+1): left_col = dx - x_floor, right_col = dx - x_floor + 1, weight_left = frac, weight_right = 1 - frac
+    c_left = padded[:, idx_left:idx_right, :]
+    c_right = padded[:, idx_left + 1 : idx_right + 1, :]
+    blended = c_left * frac + c_right * (1.0 - frac)
+    frame[y0 : y0 + ch, dx0:dx1, :] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
 
 
 def resolve_audio_track(cfg: dict[str, Any]) -> Path | None:
@@ -346,7 +684,7 @@ def make_qa_contact_sheet(frames: list[tuple[int, float, np.ndarray]], out_path:
     sheet = Image.new("RGB", (sheet_w, sheet_h), (18, 20, 24))
     draw = ImageDraw.Draw(sheet)
     try:
-        lbl_font = ImageFont.truetype(str(FONT_INTER), 15) if FONT_INTER.is_file() else ImageFont.load_default()
+        lbl_font = ImageFont.truetype(str(FONT_FALLBACK), 15) if FONT_FALLBACK.is_file() else ImageFont.load_default()
     except OSError:
         lbl_font = ImageFont.load_default()
 
@@ -358,7 +696,7 @@ def make_qa_contact_sheet(frames: list[tuple[int, float, np.ndarray]], out_path:
         thumb = Image.fromarray(arr, mode="RGB").resize((tw, th), Image.Resampling.LANCZOS)
         sheet.paste(thumb, (x0, y0))
         draw.rectangle([x0 - 1, y0 - 1, x0 + tw, y0 + th], outline=(62, 68, 78), width=1)
-        draw.text((x0 + 4, y0 + th + 6), f"f{f_idx:03d}  |  {t_sec:.2f}s", font=lbl_font, fill=(224, 228, 236))
+        draw.text((x0 + 4, y0 + th + 5), f"f{f_idx:03d} | {t_sec:.2f}s", font=lbl_font, fill=(224, 228, 236))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out_path, format="PNG", optimize=True)
@@ -369,38 +707,30 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     if not ffmpeg_bin:
         raise RenderError("FFMPEG_NOT_FOUND", "ffmpeg binary is not available.", "Install ffmpeg in the runtime environment.")
 
-    # Resolve 1..N input photos gracefully
-    raw_photos = cfg.get("photos")
-    photo_list: list[str] = []
-    if isinstance(raw_photos, list):
-        photo_list = [str(p).strip() for p in raw_photos if str(p).strip()]
+    # Resolve 1..N arbitrary count of photos and/or video clips mixed freely
+    raw_items = cfg.get("photos", cfg.get("media", cfg.get("items", cfg.get("clips"))))
+    item_list: list[str] = []
+    if isinstance(raw_items, list):
+        item_list = [str(p).strip() for p in raw_items if str(p).strip()]
     elif isinstance(cfg.get("photo"), str) and cfg["photo"].strip():
-        photo_list = [cfg["photo"].strip()]
+        item_list = [cfg["photo"].strip()]
     elif isinstance(cfg.get("source"), str) and cfg["source"].strip():
-        photo_list = [cfg["source"].strip()]
-    if not photo_list:
+        item_list = [cfg["source"].strip()]
+    if not item_list:
         raise RenderError(
-            "MISSING_PHOTO",
-            "At least one input photo is required.",
-            "Pass 1 to 8 workspace-relative photo paths in `photos`.",
+            "MISSING_MEDIA",
+            "At least one photo or video clip is required.",
+            "Pass 1..N workspace-relative image/video paths in `photos` (or `media`).",
         )
 
-    src_images: list[Image.Image] = []
-    for idx, rp in enumerate(photo_list):
-        p = resolve_input_path(rp, f"photos[{idx}]")
-        try:
-            src_images.append(ImageOps.exif_transpose(Image.open(p)).convert("RGB"))
-        except Exception as exc:
-            raise RenderError("PHOTO_DECODE_ERROR", f"Cannot decode photo '{rp}': {exc}", "Provide valid JPEG/PNG/WebP images.")
-
-    n_photos = len(src_images)
-    slot_chars = parse_slot_chars(cfg)
-    font_style = str(cfg.get("font_style", "bold")).strip().lower()
+    n_cards = len(item_list)
+    card_tokens = parse_all_card_tokens(cfg, n_cards)
+    prefer_bold = str(cfg.get("font_style", "serif")).strip().lower() in {"bold", "serif_bold", "heavy"}
 
     raw_palette = cfg.get("palette")
-    palette_hex = DEFAULT_PALETTE[:]
+    palette_hex = [DEFAULT_PALETTE[i % len(DEFAULT_PALETTE)] for i in range(n_cards)]
     if isinstance(raw_palette, list) and raw_palette:
-        palette_hex = [str(raw_palette[i % len(raw_palette)]) for i in range(9)]
+        palette_hex = [str(raw_palette[i % len(raw_palette)]) for i in range(n_cards)]
 
     raw_focuses = cfg.get("focus")
     user_focuses: dict[int, tuple[float, float]] = {}
@@ -414,175 +744,301 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
 
     audio_path = resolve_audio_track(cfg)
 
-    # Build the 9 pre-rendered sculptural filmstrip cards and stitch them onto a wide black strip
-    left_pad = CANVAS_W
-    right_pad = CANVAS_W
-    total_cards_w = sum(w for w, _, _ in SLOT_LAYOUTS) + CARD_GAP * (len(SLOT_LAYOUTS) - 1)
-    strip_w = left_pad + total_cards_w + right_pad
-    strip = np.zeros((CANVAS_H, strip_w, 3), dtype=np.uint8)
-
-    slot_centers: list[float] = []
-    usage_counts: dict[int, int] = {}
-    x_cursor = left_pad
-    all_glyph_ok = True
-
-    for slot_idx in range(9):
-        photo_idx = SLOT_PHOTO_SEQ[slot_idx] % n_photos
-        occ = usage_counts.get(photo_idx, 0)
-        usage_counts[photo_idx] = occ + 1
-
-        card_w, card_h, y_off = SLOT_LAYOUTS[slot_idx]
-        if slot_idx in user_focuses:
-            fx, fy = user_focuses[slot_idx]
-            zoom = 1.0
-        elif photo_idx in user_focuses and occ == 0:
-            fx, fy = user_focuses[photo_idx]
-            zoom = 1.0
-        else:
-            rfx, rfy, rzoom = REPEAT_FOCUSES[(occ * 2 + slot_idx) % len(REPEAT_FOCUSES)]
-            fx, fy, zoom = (0.50, 0.42, 1.00) if occ == 0 else (rfx, rfy, rzoom)
-
-        cropped = cover_crop(src_images[photo_idx], card_w, card_h, (fx, fy), zoom=zoom)
-        accent_rgb = parse_hex_color(palette_hex[slot_idx], (98, 216, 255))
-        card_img, ok = render_card_with_accent_char(
-            cropped, slot_chars[slot_idx], accent_rgb, CHAR_ANCHORS[slot_idx], font_style=font_style
-        )
-        all_glyph_ok = all_glyph_ok and ok
-
-        y0 = (CANVAS_H - card_h) // 2 + y_off
-        y0 = max(90, min(CANVAS_H - card_h - 90, y0))
-        strip[y0 : y0 + card_h, x_cursor : x_cursor + card_w, :] = np.asarray(card_img, dtype=np.uint8)
-
-        slot_centers.append(x_cursor + card_w * 0.5)
-        x_cursor += card_w + CARD_GAP
-
-    # Compute exact camera horizontal track across 242 frames
-    def camera_center_x(f_idx: int) -> tuple[float, float]:
-        """Return (center_x_in_strip, brightness_alpha) for frame f_idx."""
-        alpha = 1.0
-        open_dx = 0.0
-        if f_idx < OPENING_FRAMES:
-            u = f_idx / float(OPENING_FRAMES)
-            e = quintic_ease(u)
-            alpha = 0.35 + 0.65 * e
-            open_dx = (1.0 - e) * 28.0
-
-        # Accumulate smooth quintic transitions on the 8 exact beats
-        cx = slot_centers[0]
-        active_slot = 0
-        in_slide = False
-        for i, b in enumerate(BEATS):
-            delta = slot_centers[i + 1] - slot_centers[i]
-            if f_idx >= b + SLIDE_FRAMES:
-                cx += delta
-                active_slot = i + 1
-            elif f_idx >= b:
-                u = (f_idx - b) / float(SLIDE_FRAMES)
-                cx += delta * quintic_ease(u)
-                in_slide = True
-                break
-            else:
-                break
-
-        # Subtle gallery breathing drift during hold beats
-        if not in_slide and f_idx >= OPENING_FRAMES:
-            hold_start = OPENING_FRAMES if active_slot == 0 else BEATS[active_slot - 1] + SLIDE_FRAMES
-            hold_end = BEATS[active_slot] if active_slot < len(BEATS) else TOTAL_FRAMES
-            span = max(1, hold_end - hold_start)
-            prog = np.clip((f_idx - hold_start) / float(span), 0.0, 1.0)
-            cx += (prog - 0.5) * 8.0
-
-        return cx + open_dx, alpha
-
-    outputs_dir = out_dir / "outputs"
-    work_dir = out_dir / "work"
-    outputs_dir.mkdir(parents=True, exist_ok=True)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    mp4_path = outputs_dir / "final.mp4"
-    qa_path = work_dir / "qa_keyframes.png"
-
-    cmd: list[str] = [
-        ffmpeg_bin,
-        "-y",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{CANVAS_W}x{CANVAS_H}",
-        "-r",
-        str(FPS),
-        "-i",
-        "pipe:0",
-    ]
-    if audio_path is not None:
-        cmd.extend(["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "128k", "-shortest"])
+    # Timeline calculation: adapts cleanly to 1..N arbitrary items
+    if n_cards == 1:
+        total_frames = 90  # 3.0s gentle drift + sequential multi-character pop-out
+        slide_starts: list[int] = []
+        arrive_frames = [3]
     else:
-        cmd.append("-an")
-    cmd.extend(
-        [
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            "18",
-            "-preset",
-            "medium",
-            "-movflags",
-            "+faststart",
-            str(mp4_path),
-        ]
-    )
+        slide_starts = [OPENING_FRAMES + HOLD_FRAMES + i * STEP_FRAMES for i in range(n_cards - 1)]
+        arrive_frames = [3] + [s + SLIDE_FRAMES for s in slide_starts]
+        total_frames = slide_starts[-1] + SLIDE_FRAMES + (HOLD_FRAMES + 4)
+    duration_sec = total_frames / FPS
 
-    qa_indices = {4, 22, 54, 86, 148, 232}
-    qa_frames: list[tuple[int, float, np.ndarray]] = []
+    # Prepare cards metadata, strip horizontal coordinates, image arrays / video readers, and pre-rendered token sprites
+    cards: list[dict[str, Any]] = []
+    video_readers: list[VideoCardReader] = []
+    x_cursor = float(CANVAS_W)
+    all_glyph_ok = True
+    video_count = 0
+    photo_count = 0
 
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, shell=False)
-    assert proc.stdin is not None
     try:
-        for f_idx in range(TOTAL_FRAMES):
-            cx, alpha = camera_center_x(f_idx)
-            x_left = cx - CANVAS_W * 0.5
-            x0 = int(math.floor(x_left))
-            frac = x_left - x0
-            x0 = max(0, min(strip_w - CANVAS_W - 2, x0))
+        for i, rp in enumerate(item_list):
+            p = resolve_input_path(rp, f"photos[{i}]")
+            card_w, card_h, y_off = CARD_LAYOUTS[i % len(CARD_LAYOUTS)]
+            y0 = max(140, min(CANVAS_H - card_h - 140, (CANVAS_H - card_h) // 2 + y_off))
+            fx, fy = user_focuses.get(i, (0.50, 0.42))
 
-            # Sub-pixel linear interpolation horizontally for silky-smooth 7-frame quintic slides
-            if frac < 1e-3:
-                frame = strip[:, x0 : x0 + CANVAS_W, :]
+            reader: VideoCardReader | None = None
+            static_rgb: np.ndarray | None = None
+            if is_video_path(p):
+                video_count += 1
+                reader = VideoCardReader(ffmpeg_bin, p, card_w, card_h, (fx, fy))
+                video_readers.append(reader)
+                ref_rgb = reader.first_frame
             else:
-                f0 = strip[:, x0 : x0 + CANVAS_W, :].astype(np.float32)
-                f1 = strip[:, x0 + 1 : x0 + 1 + CANVAS_W, :].astype(np.float32)
-                frame = np.clip(f0 * (1.0 - frac) + f1 * frac, 0.0, 255.0).astype(np.uint8)
+                photo_count += 1
+                try:
+                    img = ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+                except Exception as exc:
+                    raise RenderError(
+                        "PHOTO_DECODE_ERROR",
+                        f"Cannot decode image '{rp}': {exc}",
+                        "Provide valid JPEG/PNG/WebP images or MP4/MOV clips.",
+                    )
+                cropped = cover_crop(img, card_w, card_h, (fx, fy), zoom=1.0)
+                static_rgb = apply_subtle_gallery_vignette(np.asarray(cropped, dtype=np.uint8))
+                ref_rgb = static_rgb
 
-            if alpha < 0.999:
-                frame = np.clip(frame.astype(np.float32) * alpha, 0.0, 255.0).astype(np.uint8)
+            tokens = card_tokens[i]
+            face_box = detect_face_norm_box(ref_rgb)
+            positions = pick_best_positions(i, len(tokens), face_box)
+            accent_rgb = parse_hex_color(palette_hex[i], (255, 226, 89))
 
-            proc.stdin.write(np.ascontiguousarray(frame).tobytes())
-            if f_idx in qa_indices:
-                qa_frames.append((f_idx, f_idx / FPS, frame.copy()))
+            # Medium-delicate poetic font size (~48-55px on 720px canvas, crisp mobile readability)
+            base_fs = int(round(card_w * (0.122 if len(tokens) <= 4 else 0.110)))
+            base_fs = max(44, min(56, base_fs))
 
-        proc.stdin.close()
-        stderr_bytes = proc.stderr.read() if proc.stderr else b""
-        ret = proc.wait()
-        if ret != 0:
-            raise RenderError(
-                "FFMPEG_ENCODE_FAILED",
-                f"ffmpeg exited with status {ret}.",
-                "Check ffmpeg encoder availability and output directory permissions.",
-                {"stderr": stderr_bytes.decode("utf-8", errors="replace")[:500]},
+            # Pop-out schedule: tokens pop sequentially every 4-5 frames (finishing well before slide)
+            arrive_f = arrive_frames[i]
+            if n_cards == 1:
+                pop_step = 7
+                pop_start = 8
+            else:
+                pop_step = 4 if len(tokens) <= 4 else 3
+                pop_start = arrive_f + 1
+
+            token_entries: list[dict[str, Any]] = []
+            for t_idx, tok in enumerate(tokens):
+                nx, ny = positions[t_idx]
+                tx = int(round(nx * card_w))
+                ty = int(round(ny * card_h))
+                # Measure local luminance around token center
+                lx0 = max(0, tx - base_fs)
+                lx1 = min(card_w, tx + base_fs)
+                ly0 = max(0, ty - base_fs)
+                ly1 = min(card_h, ty + base_fs)
+                patch = ref_rgb[ly0:ly1, lx0:lx1].astype(np.float32) / 255.0
+                loc_luma = float(np.mean(0.299 * patch[..., 0] + 0.587 * patch[..., 1] + 0.114 * patch[..., 2])) if patch.size else 0.35
+
+                sprite_pil, ok = render_token_sprite(tok, base_fs, accent_rgb, loc_luma, prefer_bold=prefer_bold)
+                all_glyph_ok = all_glyph_ok and ok
+                token_entries.append(
+                    {
+                        "text": tok,
+                        "cx": tx,
+                        "cy": ty,
+                        "pop_frame": pop_start + t_idx * pop_step,
+                        "sprite_pil": sprite_pil,
+                        "sprite_np": np.asarray(sprite_pil, dtype=np.uint8),
+                    }
+                )
+
+            center_x = x_cursor + card_w * 0.5
+            cards.append(
+                {
+                    "idx": i,
+                    "x": x_cursor,
+                    "center_x": center_x,
+                    "w": card_w,
+                    "h": card_h,
+                    "y0": y0,
+                    "static_rgb": static_rgb,
+                    "reader": reader,
+                    "tokens": token_entries,
+                    "vis_start": 10**9,
+                    "vis_end": -1,
+                }
             )
-    except Exception:
+            x_cursor += card_w + CARD_GAP
+
+        slot_centers = [c["center_x"] for c in cards]
+
+        def camera_center_x(f_idx: int) -> tuple[float, float]:
+            alpha = 1.0
+            open_dx = 0.0
+            if f_idx < OPENING_FRAMES:
+                e = quintic_ease(f_idx / float(OPENING_FRAMES))
+                alpha = 0.42 + 0.58 * e
+                open_dx = (1.0 - e) * 20.0
+
+            if n_cards == 1:
+                prog = f_idx / float(max(1, total_frames - 1))
+                drift = (prog - 0.5) * 26.0
+                return slot_centers[0] + drift + open_dx, alpha
+
+            cx = slot_centers[0]
+            active = 0
+            in_slide = False
+            for idx_s, s0 in enumerate(slide_starts):
+                delta = slot_centers[idx_s + 1] - slot_centers[idx_s]
+                if f_idx >= s0 + SLIDE_FRAMES:
+                    cx += delta
+                    active = idx_s + 1
+                elif f_idx >= s0:
+                    u = (f_idx - s0) / float(SLIDE_FRAMES)
+                    cx += delta * ease_out_slide(u)
+                    in_slide = True
+                    break
+                else:
+                    break
+
+            if not in_slide and f_idx >= OPENING_FRAMES:
+                hold_start = OPENING_FRAMES if active == 0 else slide_starts[active - 1] + SLIDE_FRAMES
+                hold_end = slide_starts[active] if active < len(slide_starts) else total_frames
+                prog = np.clip((f_idx - hold_start) / float(max(1, hold_end - hold_start)), 0.0, 1.0)
+                cx += (prog - 0.5) * 6.0
+
+            return cx + open_dx, alpha
+
+        # Precompute exact visibility window per card so video readers only stay open while on-screen
+        cam_track: list[tuple[float, float]] = [camera_center_x(f) for f in range(total_frames)]
+        for f_idx, (cx, _) in enumerate(cam_track):
+            x_left = cx - CANVAS_W * 0.5
+            x_right = x_left + CANVAS_W
+            for c in cards:
+                if c["x"] + c["w"] > x_left - 2 and c["x"] < x_right + 2:
+                    if f_idx < c["vis_start"]:
+                        c["vis_start"] = f_idx
+                    if f_idx > c["vis_end"]:
+                        c["vis_end"] = f_idx
+
+        # Pick 6 evenly spaced QA frames at fully-popped moments across the album
+        qa_targets_list: list[int] = []
+        if n_cards == 1:
+            qa_targets_list = [4, 15, 24, 34, 52, 80]
+        else:
+            # One representative fully-popped frame per card, sampled across 6 cards
+            card_best_frames: list[int] = []
+            for i in range(n_cards):
+                hold_end = slide_starts[i] - 2 if i < len(slide_starts) else total_frames - 4
+                card_best_frames.append(max(arrive_frames[i], hold_end))
+            if n_cards >= 6:
+                idxs = np.linspace(0, n_cards - 1, 6).round().astype(int).tolist()
+                qa_targets_list = [card_best_frames[k] for k in idxs]
+            else:
+                qa_targets_list = np.linspace(max(6, arrive_frames[0] + 4), total_frames - 4, 6).round().astype(int).tolist()
+        qa_targets = set(int(np.clip(f, 0, total_frames - 1)) for f in qa_targets_list)
+
+        outputs_dir = out_dir / "outputs"
+        work_dir = out_dir / "work"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        mp4_path = outputs_dir / "final.mp4"
+        qa_path = work_dir / "qa_keyframes.png"
+
+        cmd: list[str] = [
+            ffmpeg_bin,
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{CANVAS_W}x{CANVAS_H}",
+            "-r",
+            str(FPS),
+            "-i",
+            "pipe:0",
+        ]
+        if audio_path is not None:
+            cmd.extend(["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "128k", "-shortest"])
+        else:
+            cmd.append("-an")
+        cmd.extend(
+            [
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-crf",
+                "18",
+                "-preset",
+                "medium",
+                "-movflags",
+                "+faststart",
+                str(mp4_path),
+            ]
+        )
+
+        qa_frames: list[tuple[int, float, np.ndarray]] = []
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, shell=False)
+        assert proc.stdin is not None
         try:
-            proc.kill()
+            for f_idx in range(total_frames):
+                cx, alpha = cam_track[f_idx]
+                x_left = cx - CANVAS_W * 0.5
+                x_right = x_left + CANVAS_W
+
+                frame = np.zeros((CANVAS_H, CANVAS_W, 3), dtype=np.uint8)
+
+                for c in cards:
+                    reader: VideoCardReader | None = c["reader"]
+                    if f_idx < c["vis_start"] or f_idx > c["vis_end"]:
+                        if reader is not None and f_idx > c["vis_end"]:
+                            reader.close()
+                        continue
+                    if c["x"] + c["w"] <= x_left - 2 or c["x"] >= x_right + 2:
+                        continue
+
+                    if reader is not None:
+                        base_rgb = reader.next_frame().copy()
+                    else:
+                        base_rgb = c["static_rgb"].copy()
+
+                    # Overlay popped-out Chinese calligraphy tokens with snappy spring animation
+                    for tok in c["tokens"]:
+                        age = f_idx - tok["pop_frame"]
+                        if age < 0:
+                            continue
+                        if age >= POP_DUR:
+                            alpha_blit_rgba_onto_rgb(base_rgb, tok["sprite_np"], tok["cx"], tok["cy"], 1.0)
+                        else:
+                            u = (age + 1) / float(POP_DUR)
+                            sc = pop_spring_scale(u)
+                            fade = min(1.0, (age + 1) / 2.2)
+                            sp_pil: Image.Image = tok["sprite_pil"]
+                            nw = max(2, int(round(sp_pil.width * sc)))
+                            nh = max(2, int(round(sp_pil.height * sc)))
+                            scaled = np.asarray(sp_pil.resize((nw, nh), Image.Resampling.BILINEAR), dtype=np.uint8)
+                            alpha_blit_rgba_onto_rgb(base_rgb, scaled, tok["cx"], tok["cy"], fade)
+
+                    blit_card_subpixel(frame, base_rgb, c["x"] - x_left, c["y0"])
+
+                if alpha < 0.999:
+                    frame = np.clip(frame.astype(np.float32) * alpha, 0.0, 255.0).astype(np.uint8)
+
+                proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+                if f_idx in qa_targets:
+                    qa_frames.append((f_idx, f_idx / FPS, frame.copy()))
+
+            proc.stdin.close()
+            stderr_bytes = proc.stderr.read() if proc.stderr else b""
+            ret = proc.wait()
+            if ret != 0:
+                raise RenderError(
+                    "FFMPEG_ENCODE_FAILED",
+                    f"ffmpeg exited with status {ret}.",
+                    "Check ffmpeg encoder availability and output directory permissions.",
+                    {"stderr": stderr_bytes.decode("utf-8", errors="replace")[:500]},
+                )
         except Exception:
-            pass
-        raise
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise
+    finally:
+        for vr in video_readers:
+            vr.close()
 
     qa_frames.sort(key=lambda item: item[0])
+    # Ensure exactly 6 QA tiles even if total_frames was small
+    while len(qa_frames) < 6 and qa_frames:
+        qa_frames.append(qa_frames[-1])
     make_qa_contact_sheet(qa_frames, qa_path)
 
     cwd = Path.cwd().resolve()
@@ -601,17 +1057,19 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
             "width": CANVAS_W,
             "height": CANVAS_H,
             "fps": FPS,
-            "frames": TOTAL_FRAMES,
-            "duration_sec": round(DURATION_SEC, 3),
+            "frames": total_frames,
+            "duration_sec": round(duration_sec, 3),
             "has_audio": audio_path is not None,
         },
         "qa": {
             "keyframes_relative_path": rel_qa,
         },
         "metadata": {
-            "input_photo_count": n_photos,
-            "slot_chars": slot_chars,
-            "beats": BEATS,
+            "input_count": n_cards,
+            "photo_count": photo_count,
+            "video_count": video_count,
+            "card_tokens": card_tokens,
+            "slide_starts": slide_starts,
         },
         "checks": {
             "glyph_coverage": "ok" if all_glyph_ok else "partial",
@@ -622,7 +1080,7 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Horizontal Filmstrip Album (v07) offline renderer.")
+    parser = argparse.ArgumentParser(description="Horizontal Filmstrip Album (b5-v07) offline renderer.")
     parser.add_argument("--out", required=True, help="Output directory inside workspace.")
     parser.add_argument("--config-json", dest="config_json", default=None, help="JSON config string.")
     parser.add_argument("--config", dest="config_path", default=None, help="Optional JSON config file or '-' for stdin.")
