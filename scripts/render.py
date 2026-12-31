@@ -80,7 +80,8 @@ PUNCT_ATTACH = set("。，、.,!?！？·…~—")
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 FONTS_DIR = SKILL_ROOT / "assets" / "fonts"
-FONT_PRIMARY = FONTS_DIR / "ZCOOLXiaoWei-Regular.ttf"
+FONT_BRUSH = FONTS_DIR / "MaShanZheng-Regular.ttf"
+FONT_SERIF = FONTS_DIR / "ZCOOLXiaoWei-Regular.ttf"
 FONT_FALLBACK = FONTS_DIR / "NotoSerifSC-Bold.ttf"
 REF_AUDIO_PATH = SKILL_ROOT / "assets" / "reference.m4a"
 
@@ -192,8 +193,17 @@ def read_ttf_cmap(path: Path) -> set[int]:
     return cps
 
 
-def select_font_for_token(token: str, size: int, prefer_bold: bool = False) -> tuple[ImageFont.FreeTypeFont, bool]:
-    order = [FONT_FALLBACK, FONT_PRIMARY] if prefer_bold else [FONT_PRIMARY, FONT_FALLBACK]
+def get_font_order(font_style: str = "brush") -> list[Path]:
+    style = str(font_style or "brush").strip().lower()
+    if style in {"serif", "xiaowei"}:
+        return [FONT_SERIF, FONT_FALLBACK]
+    if style in {"bold", "serif_bold", "heavy"}:
+        return [FONT_FALLBACK, FONT_SERIF]
+    return [FONT_BRUSH, FONT_SERIF, FONT_FALLBACK]
+
+
+def select_font_for_token(token: str, size: int, font_style: str = "brush") -> tuple[ImageFont.FreeTypeFont, bool]:
+    order = get_font_order(font_style)
     chars = [ch for ch in token if not ch.isspace()]
     for path in order:
         if not path.is_file():
@@ -211,6 +221,36 @@ def select_font_for_token(token: str, size: int, prefer_bold: bool = False) -> t
             except OSError:
                 continue
     return ImageFont.load_default(), False
+
+
+def select_fonts_per_char(text: str, size: int, font_style: str = "brush") -> tuple[list[tuple[str, ImageFont.FreeTypeFont]], bool]:
+    """Resolve each glyph via TrueType cmap fallback (MaShanZheng -> ZCOOLXiaoWei -> NotoSerifSC)."""
+    order = get_font_order(font_style)
+    loaded: dict[Path, ImageFont.FreeTypeFont] = {}
+    runs: list[tuple[str, ImageFont.FreeTypeFont]] = []
+    all_ok = True
+    for ch in text:
+        chosen_font: ImageFont.FreeTypeFont | None = None
+        for path in order:
+            if not path.is_file():
+                continue
+            cmap = read_ttf_cmap(path)
+            if ch.isspace() or not cmap or ord(ch) in cmap:
+                if path not in loaded:
+                    try:
+                        loaded[path] = ImageFont.truetype(str(path), max(14, int(size)))
+                    except OSError:
+                        continue
+                chosen_font = loaded[path]
+                break
+        if chosen_font is None:
+            all_ok = False
+            chosen_font, _ = select_font_for_token(ch, size, font_style=font_style)
+        if runs and runs[-1][1] is chosen_font:
+            runs[-1] = (runs[-1][0] + ch, chosen_font)
+        else:
+            runs.append((ch, chosen_font))
+    return runs, all_ok
 
 
 def resolve_input_path(raw: str, field: str) -> Path:
@@ -512,65 +552,81 @@ def render_token_sprite(
     font_size: int,
     accent_rgb: tuple[int, int, int],
     local_luma: float,
-    prefer_bold: bool = False,
+    font_style: str = "brush",
 ) -> tuple[Image.Image, bool]:
-    """Pre-render a crisp 2x-supersampled Chinese serif token with soft dark halo & tight '。' kerning."""
+    """Pre-render a crisp 2x-supersampled calligraphic/serif token with soft dark halo & tight '。' kerning."""
     ss = 2
     fs_hi = font_size * ss
-    font_hi, ok = select_font_for_token(token, fs_hi, prefer_bold=prefer_bold)
 
     # Separate trailing Chinese period '。' so it sits tightly tucked at bottom-right like v07
     has_cn_dot = len(token) >= 2 and token.endswith("。")
     main_part = token[:-1] if has_cn_dot else token
+    runs, ok = select_fonts_per_char(main_part, fs_hi, font_style=font_style)
 
     probe = Image.new("RGBA", (fs_hi * 5, fs_hi * 3), (0, 0, 0, 0))
     pd = ImageDraw.Draw(probe)
-    bb_m = pd.textbbox((0, 0), main_part, font=font_hi)
-    mw = max(1, bb_m[2] - bb_m[0])
-    mh = max(1, bb_m[3] - bb_m[1])
+    run_layouts: list[tuple[str, ImageFont.FreeTypeFont, int]] = []
+    cur_x = 0
+    min_x, min_y, max_x, max_y = 10**9, 10**9, -10**9, -10**9
+    for seg, fnt in runs:
+        bb = pd.textbbox((cur_x, 0), seg, font=fnt)
+        run_layouts.append((seg, fnt, cur_x))
+        min_x = min(min_x, bb[0])
+        min_y = min(min_y, bb[1])
+        max_x = max(max_x, bb[2])
+        max_y = max(max_y, bb[3])
+        adv = int(round(pd.textlength(seg, font=fnt)))
+        cur_x += max(adv, bb[2] - bb[0])
+    if not run_layouts:
+        min_x = min_y = 0
+        max_x = max_y = fs_hi
+    mw = max(1, max_x - min_x)
+    mh = max(1, max_y - min_y)
 
-    dot_font_hi = font_hi
+    dot_font_hi: ImageFont.FreeTypeFont | None = None
     dot_dx = 0
     dot_w = 0
     bb_d = (0, 0, 0, 0)
     if has_cn_dot:
-        dot_font_hi, ok_d = select_font_for_token("。", int(fs_hi * 0.86), prefer_bold=prefer_bold)
+        dot_font_hi, ok_d = select_font_for_token("。", int(fs_hi * 0.86), font_style=font_style)
         ok = ok and ok_d
         bb_d = pd.textbbox((0, 0), "。", font=dot_font_hi)
         dot_w = max(1, bb_d[2] - bb_d[0])
-        dot_dx = int(round(mw * 0.96))
+        dot_dx = int(round(mw * 0.94))
 
-    total_w_hi = mw + (dot_dx - mw + dot_w + int(fs_hi * 0.08) if has_cn_dot else 0)
-    total_h_hi = max(mh, int(fs_hi * 1.05))
-    pad_hi = 26 * ss
+    total_w_hi = mw + (dot_dx - mw + dot_w + int(fs_hi * 0.10) if has_cn_dot else 0)
+    total_h_hi = max(mh, int(fs_hi * 1.08))
+    pad_hi = 30 * ss
     canvas_w_hi = total_w_hi + pad_hi * 2
     canvas_h_hi = total_h_hi + pad_hi * 2
 
-    ox = pad_hi - bb_m[0]
-    oy = (canvas_h_hi - mh) // 2 - bb_m[1]
+    ox = pad_hi - min_x
+    oy = (canvas_h_hi - mh) // 2 - min_y
 
     # Auto-contrast tuning: keep luminous poetic hues pure & glowing with crisp soft dark halo
     r, g, b = accent_rgb
+    is_brush = str(font_style or "brush").strip().lower() == "brush"
     if local_luma > 0.70:
         fg_rgb = (r, g, b)
-        sh_alpha = 235
-        blur_r = 5.2
-        halo_sw = max(2, int(round(2.4 * ss)))
+        sh_alpha = 246 if is_brush else 235
+        blur_r = 4.8 if is_brush else 5.2
+        halo_sw = max(2, int(round((2.6 if is_brush else 2.4) * ss)))
     elif local_luma > 0.48:
         fg_rgb = (r, g, b)
-        sh_alpha = 205
-        blur_r = 4.6
-        halo_sw = max(2, int(round(1.8 * ss)))
+        sh_alpha = 218 if is_brush else 205
+        blur_r = 4.3 if is_brush else 4.6
+        halo_sw = max(2, int(round((2.1 if is_brush else 1.8) * ss)))
     else:
         fg_rgb = (min(255, int(r * 1.05)), min(255, int(g * 1.05)), min(255, int(b * 1.05)))
-        sh_alpha = 180
-        blur_r = 4.0
-        halo_sw = max(1, int(round(1.4 * ss)))
+        sh_alpha = 192 if is_brush else 180
+        blur_r = 3.8 if is_brush else 4.0
+        halo_sw = max(1, int(round((1.6 if is_brush else 1.4) * ss)))
 
     def draw_parts(dr: ImageDraw.ImageDraw, fill: tuple[int, int, int, int], dy: int = 0, sw: int = 0) -> None:
         sfill = fill if sw else None
-        dr.text((ox, oy + dy), main_part, font=font_hi, fill=fill, stroke_width=sw, stroke_fill=sfill)
-        if has_cn_dot:
+        for seg, fnt, seg_x in run_layouts:
+            dr.text((ox + seg_x, oy + dy), seg, font=fnt, fill=fill, stroke_width=sw, stroke_fill=sfill)
+        if has_cn_dot and dot_font_hi is not None:
             dx_pos = pad_hi + dot_dx - bb_d[0]
             dy_pos = (canvas_h_hi - mh) // 2 + mh - (bb_d[3] - bb_d[1]) - bb_d[1] + int(fs_hi * 0.04) + dy
             dr.text((dx_pos, dy_pos), "。", font=dot_font_hi, fill=fill, stroke_width=sw, stroke_fill=sfill)
@@ -725,7 +781,8 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
 
     n_cards = len(item_list)
     card_tokens = parse_all_card_tokens(cfg, n_cards)
-    prefer_bold = str(cfg.get("font_style", "serif")).strip().lower() in {"bold", "serif_bold", "heavy"}
+    raw_font_style = str(cfg.get("font_style", "brush")).strip().lower()
+    font_style = raw_font_style if raw_font_style in {"brush", "serif", "xiaowei", "bold", "serif_bold", "heavy"} else "brush"
 
     raw_palette = cfg.get("palette")
     palette_hex = [DEFAULT_PALETTE[i % len(DEFAULT_PALETTE)] for i in range(n_cards)]
@@ -796,9 +853,13 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
             positions = pick_best_positions(i, len(tokens), face_box)
             accent_rgb = parse_hex_color(palette_hex[i], (255, 226, 89))
 
-            # Medium-delicate poetic font size (~48-55px on 720px canvas, crisp mobile readability)
+            # Calligraphic brush script reads slightly smaller than printed serif; bump ~1.15x (~46-62px)
             base_fs = int(round(card_w * (0.122 if len(tokens) <= 4 else 0.110)))
-            base_fs = max(44, min(56, base_fs))
+            if font_style == "brush":
+                base_fs = int(round(base_fs * 1.15))
+                base_fs = max(46, min(62, base_fs))
+            else:
+                base_fs = max(44, min(56, base_fs))
 
             # Pop-out schedule: tokens pop sequentially every 4-5 frames (finishing well before slide)
             arrive_f = arrive_frames[i]
@@ -822,7 +883,7 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
                 patch = ref_rgb[ly0:ly1, lx0:lx1].astype(np.float32) / 255.0
                 loc_luma = float(np.mean(0.299 * patch[..., 0] + 0.587 * patch[..., 1] + 0.114 * patch[..., 2])) if patch.size else 0.35
 
-                sprite_pil, ok = render_token_sprite(tok, base_fs, accent_rgb, loc_luma, prefer_bold=prefer_bold)
+                sprite_pil, ok = render_token_sprite(tok, base_fs, accent_rgb, loc_luma, font_style=font_style)
                 all_glyph_ok = all_glyph_ok and ok
                 token_entries.append(
                     {
@@ -1068,6 +1129,7 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
             "input_count": n_cards,
             "photo_count": photo_count,
             "video_count": video_count,
+            "font_style": font_style,
             "card_tokens": card_tokens,
             "slide_starts": slide_starts,
         },

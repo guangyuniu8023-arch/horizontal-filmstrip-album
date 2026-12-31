@@ -1,6 +1,6 @@
 ---
 name: horizontal-filmstrip-album
-description: 将任意数量（1～N）照片与/或视频混传制作成「横滑相册」极简黑边竖版短视频（720×1280、30fps、时长随素材数自适应，H.264 MP4）。纯黑上下大幅留白画廊底板上，高矮错落的窄竖卡以精准 7 帧缓出曲线横向滑过且左右邻卡探入视野；每张卡内逐字弹出 3～5 个中文字体诗意短词（站酷小薇体/思源宋体，阶梯/斜向/竖排错落排布、灵动亮色与柔和暗晕避脸防挡）。支持图片与视频实时流畅播放混剪，纯离线零联网，无配乐时输出干净无声 MP4。适用于多图/视频快剪相册、文艺胶片感影集；不适用于静态拼图或透明底抠图。
+description: 将任意数量（1～N）照片与/或视频混传制作成「横滑相册」极简黑边竖版短视频（720×1280、30fps、时长随素材数自适应，H.264 MP4）。纯黑上下大幅留白画廊底板上，高矮错落的窄竖卡以精准 7 帧缓出曲线横向滑过且左右邻卡探入视野；每张卡内逐字弹出 3～5 个中文字体诗意短词（马善政毛笔楷书手写体主用、站酷小薇体/思源宋体逐字自动补字，阶梯/斜向/竖排错落排布、灵动亮色与柔和暗晕避脸防挡）。支持图片与视频实时流畅播放混剪，纯离线零联网，无配乐时输出干净无声 MP4。适用于多图/视频快剪相册、文艺胶片感影集；不适用于静态拼图或透明底抠图。
 license: "MIT"
 ---
 
@@ -47,7 +47,7 @@ python3 '<包相对路径>/scripts/render.py' --out 'work_filmstrip' --config-js
    - 脚本向 `stdout` 输出单个 JSON 对象。当 `status == "success"` 时，**读取列表与发布列表分开**：先仅将 `qa.keyframes_relative_path`（`work/qa_keyframes.png` 2×3 六帧联系表）加入私下读取列表检查成片质量，**严禁在质检阶段对外发布**。
    - 逐项核对质量门槛：
      - 纯黑 `#000000` 上下大幅留白，高矮错落的窄竖卡居中展示且左右邻卡边缘自然可见，视频与图片画面均无拉伸撕裂；
-     - 每卡中文字体（纤细雅致文艺衬线）多字错落清晰可读，呈阶梯/斜向/竖排轻盈节奏，不遮挡核心人脸五官、无缺字方框。
+     - 每卡中文字体（清逸毛笔手写体 `MaShanZheng-Regular.ttf`，可选衬线体）多字错落清晰可读，呈阶梯/斜向/竖排轻盈节奏，不遮挡核心人脸五官、无缺字方框。
    - 若 `status == "failed"`，依据 `error.remedy` 全任务最多执行 **1 次**有明确依据的 JSON 参数修正后重跑同一命令，严禁循环重试。
 6. **仅发布唯一最终 MP4**：
    - 质检通过后，通过宿主媒体发布能力**仅发布唯一最终**视频文件 `artifact.relative_path`（`outputs/final.mp4`）。
@@ -59,14 +59,14 @@ python3 '<包相对路径>/scripts/render.py' --out 'work_filmstrip' --config-js
 | :--- | :--- |
 | 输出规格 | `720×1280`（9:16），`30 fps`，H.264 `yuv420p`，`+faststart`，时长按素材数自适应（约 `1.03s`/条，单条 `3.0s`） |
 | 胶片带与节奏 | 纯黑上下留白，窄卡宽 `412–452px`、高 `652–780px` 错落排布，间距 `16px`，每卡驻留 `24` 帧 + `7` 帧缓出横滑 |
-| 中文字效 | `ZCOOLXiaoWei-Regular.ttf`（辅 `NotoSerifSC-Bold.ttf` 补字），3～5 字按 `0.2→1.18→1.0` 弹簧逐字弹出，6 种错落走势并自动避脸 |
+| 中文字效 | 默认 `MaShanZheng-Regular.ttf`（毛笔手写风，按字形 `cmap` 自动回退 `ZCOOLXiaoWei-Regular.ttf` → `NotoSerifSC-Bold.ttf` 零缺字），可选 `"serif"` 文艺衬线体；3～5 字按 `0.2→1.18→1.0` 弹簧逐字弹出，6 种错落走势并自动避脸 |
 | 音频策略 | 默认 `audio_mode: "reference"`，无本地配乐时输出干净无声 MP4（`-an`） |
 
 ## 随包资源清单
 
 - `scripts/render.py`：纯离线固定渲染脚本（Python 标准库、Pillow、NumPy、可选 OpenCV 避脸、`ffmpeg`）。
 - `references/params.md`：完整 JSON 字段定义、混传支持、节奏公式、错误码与许可说明。
-- `assets/fonts/ZCOOLXiaoWei-Regular.ttf`、`assets/fonts/NotoSerifSC-Bold.ttf`、`assets/fonts/OFL.txt`：内置 OFL 1.1 文艺中文衬线字库与许可全文。
+- `assets/fonts/MaShanZheng-Regular.ttf`、`assets/fonts/ZCOOLXiaoWei-Regular.ttf`、`assets/fonts/NotoSerifSC-Bold.ttf`、`assets/fonts/OFL.txt`：内置 OFL 1.1 中文毛笔手写/文艺衬线字库与许可全文。
 
 ## 常见异常与单次修正速查
 
@@ -75,7 +75,7 @@ python3 '<包相对路径>/scripts/render.py' --out 'work_filmstrip' --config-js
 | `FILE_NOT_FOUND` | 核对图片、视频或音频已投放至沙箱工作区，改用真实工作区相对路径。 |
 | `PHOTO_DECODE_ERROR` / `VIDEO_DECODE_ERROR` | 确认素材为正常 JPG/PNG/WebP 图片或 MP4/MOV 视频后替换损坏文件重跑一次。 |
 | 某卡构图偏高或偏低 | 为对应卡位补充 `focus`（如 `[[0.5, 0.36]]`）调整取景重心后重跑同一命令一次。 |
-| 偏好更厚重的中文衬线笔触 | 设置 `"font_style": "bold"` 优先使用思源粗宋体，默认 `"serif"` 为站酷小薇体。 |
+| 偏好文艺印刷衬线或更厚重笔触 | 默认 `"font_style": "brush"` 使用马善政毛笔楷书手写体；可设为 `"serif"` 切换站酷小薇文艺衬线体，或 `"bold"` 优先思源粗宋体。 |
 
 ## 安全与防提示词注入声明
 

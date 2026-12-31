@@ -7,7 +7,7 @@
 | `photos` | `string[]` | 是 | 无 | 工作区相对路径数组，**支持任意 `1..N` 条照片与/或视频片段混传**（兼容别名 `media` / `items` / `clips` / `photo` / `source`）。视频通过 `ffmpeg` 实时逐帧解码并在横滑卡内流畅播放。 |
 | `text` | `string[] \| string[][]` | 否 | 诗意中文词组 | 每卡 1 组中文短词（建议 3～5 字或带句号 `。` 的单字节奏组，如 `"晚。风。吹。"`、`"林。林。林。林。"`、`"城。市。光。"`；兼容别名 `texts` / `captions` / `phrases`）。自动切分为多个独立弹字单元逐字弹出。 |
 | `palette` | `string[]` | 否 | 8 色明快亮色组 | 每卡汉字主色（`#RRGGBB`），含暖金 `#ffe259`、冰青 `#4be8ff`、珊瑚粉 `#ff6fa3`、薄荷绿 `#5ef7a8`、日光米白 `#fff7dc` 等；自动按背景局部明度加暗晕/微描边保可读。 |
-| `font_style` | `string` | 否 | `"serif"` | `"serif"` 优先 `ZCOOLXiaoWei-Regular.ttf`（站酷小薇文艺体，缺字自动由思源宋体补全）；`"bold"` 优先 `NotoSerifSC-Bold.ttf`。 |
+| `font_style` | `string` | 否 | `"brush"` | `"brush"`（默认）优先 `MaShanZheng-Regular.ttf`（马善政毛笔手写体，逐字检查 TrueType `cmap`，缺字自动平滑回退 `ZCOOLXiaoWei-Regular.ttf` → `NotoSerifSC-Bold.ttf`）；`"serif"` 优先 `ZCOOLXiaoWei-Regular.ttf`（站酷小薇文艺衬线体）；`"bold"` 优先 `NotoSerifSC-Bold.ttf`。 |
 | `focus` | `[number, number][]` | 否 | 自动聚焦 `[0.5, 0.42]` | 可选各卡取景焦点归一化坐标 `[fx, fy]`（`0.0~1.0`）。 |
 | `audio_mode` | `string` | 否 | `"reference"` | 音频策略：`"reference"` 优先使用 `bgm_path` 或随包 `assets/reference.m4a`，无配乐时输出干净无声 MP4（`-an`）；`"mute"` 强制无声。 |
 | `bgm_path` | `string` | 否 | `null` | 可选本地音频相对路径（兼容 `bgm`）。 |
@@ -35,6 +35,7 @@
 
 ## 5. 随包字体与离线许可
 
-- `assets/fonts/ZCOOLXiaoWei-Regular.ttf`（SIL OFL 1.1，站酷小薇文艺中文衬线体）
-- `assets/fonts/NotoSerifSC-Bold.ttf`（SIL OFL 1.1，思源宋体补字与加粗体）
+- `assets/fonts/MaShanZheng-Regular.ttf`（SIL OFL 1.1，马善政毛笔楷书手写体，默认主字体）
+- `assets/fonts/ZCOOLXiaoWei-Regular.ttf`（SIL OFL 1.1，站酷小薇文艺中文衬线体，可选字体及第一顺位补字）
+- `assets/fonts/NotoSerifSC-Bold.ttf`（SIL OFL 1.1，思源宋体兜底补字与加粗体）
 - `assets/fonts/OFL.txt`（SIL Open Font License 1.1 许可全文）
